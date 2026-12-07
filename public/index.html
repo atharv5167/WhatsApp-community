@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Community Curator</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <section class="hero"><p class="eyebrow">COMMUNITY CURATOR</p><h1>Turn public links into<br /><span>shareable discoveries.</span></h1><p class="subhead">Paste a page, choose a category, and generate a WhatsApp-ready post.</p></section>
+      <section class="panel form-panel">
+        <label for="url">Source URL</label><input id="url" type="url" placeholder="https://github.com/owner/project" autocomplete="url" />
+        <div class="grid"><div><label for="category">Category</label><select id="category"><option value="open-source">Open Source</option><option value="hackathon">Hackathon</option><option value="devmeet">DevMeet</option><option value="resource">Resource Drop</option></select></div><div><label for="title">Optional title</label><input id="title" placeholder="Leave blank to extract it" /></div></div>
+        <label for="image">Upload image <span class="hint">optional</span></label><input id="image" type="file" accept="image/*" /><div id="dropzone" class="dropzone">Paste an image here or drop one into this area</div>
+        <button id="generate">Generate post <span>↗</span></button><p id="status" class="status"></p>
+      </section>
+      <section id="result" class="result hidden"><div class="result-head"><div><p class="eyebrow">GENERATED POST</p><h2 id="result-title">Ready to share</h2></div><span id="provider" class="badge"></span></div><div class="post-layout"><div id="preview-image" class="preview-image hidden"><img id="preview-img" alt="Uploaded or source poster" /></div><div id="caption"></div></div><div class="share-actions"><button id="copy" class="copy">Copy image <span>⧉</span></button><button id="copy-caption" class="secondary">Copy caption</button></div></section>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>

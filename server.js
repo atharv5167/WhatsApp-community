@@ -1,0 +1,204 @@
+import http from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { existsSync, readFileSync } from 'node:fs';
+import { extname, join, normalize } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('.', import.meta.url));
+if (existsSync(join(root, '.env'))) {
+  for (const line of readFileSync(join(root, '.env'), 'utf8').split(/\r?\n/)) {
+    const match = line.match(/^\s*([A-Z][A-Z0-9_]*)\s*=\s*(.*)\s*$/);
+    if (match && process.env[match[1]] === undefined) process.env[match[1]] = match[2].replace(/^['"]|['"]$/g, '');
+  }
+}
+const port = Number(process.env.PORT || 3000);
+
+function json(res, status, body) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(body));
+}
+
+function parseBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', chunk => { data += chunk; if (data.length > 1_000_000) reject(new Error('Request too large')); });
+    req.on('end', () => { try { resolve(JSON.parse(data || '{}')); } catch { reject(new Error('Invalid JSON')); } });
+    req.on('error', reject);
+  });
+}
+
+function githubRepo(url) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname !== 'github.com' && parsed.hostname !== 'www.github.com') return null;
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    if (parts.length < 2) return null;
+    return { owner: parts[0], repo: parts[1].replace(/\.git$/, '') };
+  } catch { return null; }
+}
+
+async function githubExtract(url) {
+  const repo = githubRepo(url);
+  if (!repo) return null;
+  const headers = { accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2026-03-10' };
+  if (process.env.GITHUB_TOKEN) headers.authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  const base = `https://api.github.com/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}`;
+  const [meta, readme] = await Promise.all([
+    fetch(base, { headers }),
+    fetch(`${base}/readme`, { headers })
+  ]);
+  if (!meta.ok) throw new Error(`GitHub returned ${meta.status}`);
+  const info = await meta.json();
+  let readmeText = '';
+  if (readme.ok) {
+    const readmeJson = await readme.json();
+    if (readmeJson.content) readmeText = Buffer.from(readmeJson.content, 'base64').toString('utf8');
+  }
+  return { provider: 'github', title: info.full_name, url, markdown: [info.description, readmeText].filter(Boolean).join('\n\n'), meta: info };
+}
+
+async function firecrawl(url) {
+  if (!process.env.FIRECRAWL_API_KEY) throw new Error('Firecrawl key is not configured');
+  const response = await fetch('https://api.firecrawl.dev/v2/scrape', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${process.env.FIRECRAWL_API_KEY}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ url, formats: ['markdown', 'html', { type: 'json', schema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'The exact event, hackathon, resource, or project title.' },
+        topic: { type: 'string', description: 'The specific topic, theme, tracks, or problem statement. Do not return generic marketplace boilerplate.' },
+        description: { type: 'string', description: 'A concise description of what the event or project is about.' },
+        date: { type: 'string', description: 'The event date and time, deadline, or validity period exactly as shown.' },
+        mode: { type: 'string', description: 'Online, offline, hybrid, or the exact mode shown on the page.' },
+        location: { type: 'string', description: 'The exact city, venue, or online location shown on the page.' },
+        eligibility: { type: 'string', description: 'Who can participate or use this resource.' },
+        technology: { type: 'string', description: 'Relevant technologies, languages, or tracks.' }
+      }
+    } } ] })
+  });
+  if (!response.ok) throw new Error(`Firecrawl returned ${response.status}`);
+  const body = await response.json();
+  return { provider: 'firecrawl', url, markdown: body.data?.markdown || body.markdown || '', html: body.data?.html || body.html || '', structured: body.data?.json || body.json || {}, meta: body.data?.metadata || body.metadata || {} };
+}
+
+async function apify(url) {
+  if (!process.env.APIFY_API_TOKEN) throw new Error('Apify token is not configured');
+  const actor = process.env.APIFY_ACTOR_ID || 'apify/website-content-crawler';
+  let input = { startUrls: [{ url }], maxCrawlDepth: 0, maxCrawlPages: 1 };
+  if (process.env.APIFY_ACTOR_INPUT_JSON) {
+    input = JSON.parse(process.env.APIFY_ACTOR_INPUT_JSON.replaceAll('{{url}}', url));
+  }
+  const endpoint = `https://api.apify.com/v2/acts/${actor.replace('/', '~')}/run-sync-get-dataset-items?token=${encodeURIComponent(process.env.APIFY_API_TOKEN)}`;
+  const response = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) });
+  if (!response.ok) throw new Error(`Apify returned ${response.status}`);
+  const items = await response.json();
+  const first = Array.isArray(items) ? items[0] || {} : items;
+  return { provider: 'apify', url, markdown: first.markdown || first.text || first.content || JSON.stringify(first), html: first.html || '', meta: first.metadata || first };
+}
+
+function cleanText(value = '') {
+  return String(value).replace(/!\[[^\]]*\]\([^)]*\)/g, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/<[^>]+>/g, ' ').replace(/[#*_`]/g, '').replace(/\s+/g, ' ').trim();
+}
+
+function cleanUrl(value = '') {
+  try {
+    const parsed = new URL(value);
+    for (const key of [...parsed.searchParams.keys()]) if (/^(utm_|fbclid|gclid)/i.test(key)) parsed.searchParams.delete(key);
+    return parsed.toString();
+  } catch { return value; }
+}
+
+function usable(value = '') {
+  const text = cleanText(value);
+  return /^(check the source page|check source page|not mentioned|not specified|unknown|n\/a|-|—)$/i.test(text) ? '' : text;
+}
+
+function formatDate(value = '') {
+  const input = cleanText(value);
+  if (!input) return '';
+  const parsed = new Date(input);
+  if (Number.isNaN(parsed.getTime())) return input.replace('T', ' ').replace(/(?:Z|[+-]\d{2}:?\d{2})$/, '').trim();
+  return new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' }).format(parsed);
+}
+
+function jsonLd(html = '') {
+  const values = [];
+  for (const match of html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    try { const parsed = JSON.parse(match[1].trim()); values.push(...(Array.isArray(parsed) ? parsed : [parsed])); } catch { /* malformed JSON-LD is common */ }
+  }
+  return values.find(item => /event|hackathon|meetup/i.test(item?.['@type'] || '')) || values[0] || {};
+}
+
+function extract(scraped, requestedTitle, url) {
+  const meta = scraped.meta || {};
+  let structured = scraped.structured || {};
+  if (typeof structured === 'string') { try { structured = JSON.parse(structured); } catch { structured = {}; } }
+  const ld = jsonLd(scraped.html);
+  const text = cleanText(scraped.markdown || '');
+  const description = usable(structured.description || meta.description || ld.description || text.split(/\n\s*\n/)[0] || '');
+  const title = usable(requestedTitle || structured.title || meta.title || ld.name || scraped.title || '') || 'Untitled community post';
+  const start = ld.startDate || ld.datePublished || meta.publishedTime || '';
+  const end = ld.endDate || '';
+  const dateValue = structured.date || (start ? `${start}${end ? ` – ${end}` : ''}` : (text.match(/\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4}\b|\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/i)?.[0] || ''));
+  const date = dateValue.includes(' – ') ? dateValue.split(' – ').map(formatDate).join(' – ') : formatDate(dateValue);
+  const location = typeof ld.location === 'string' ? ld.location : [ld.location?.name, ld.location?.address?.streetAddress, ld.location?.address?.addressLocality].filter(Boolean).join(', ');
+  const mode = usable(structured.mode || (/OnlineEventAttendanceMode|online|virtual|remote/i.test(`${ld.eventAttendanceMode || ''} ${text}`) ? 'Online' : (location ? 'In person' : '')));
+  const register = cleanUrl(url);
+  return {
+    title,
+    topic: usable(structured.topic || ''),
+    description: description.slice(0, 500),
+    organizer: cleanText(ld.organizer?.name || ld.organizer || meta.author || ''),
+    tech: usable(structured.technology || meta.programmingLanguage || meta.language || ''),
+    date,
+    mode,
+    location: usable(structured.location || location),
+    eligibility: usable(structured.eligibility || ld.audience || ld.eligibility || ''),
+    register,
+    sourceUrl: register,
+    imageUrl: meta.ogImage || meta.image || (typeof ld.image === 'string' ? ld.image : ld.image?.url) || '',
+    rawPreview: text.slice(0, 1200)
+  };
+}
+
+function formatPost(category, data) {
+  if (category === 'open-source') return `━━━━━━━━━━━━━━━━━━━━\n🟣 OPEN SOURCE PICK\n━━━━━━━━━━━━━━━━━━━━\n\n📦 Project: ${data.title}\nWhat it does: ${data.description}\n💡 Why it's useful: Explore the project and its documentation.\n🛠 Tech: ${data.tech || 'See the repository'}\n🔗 GitHub: ${data.sourceUrl}\n🚀 Try it: ${data.sourceUrl}`;
+  if (category === 'resource') return `━━━━━━━━━━━━━━━━━━━━\n🟢 RESOURCE DROP\n━━━━━━━━━━━━━━━━━━━━\n\n🧰 Resource: ${data.title}\n🎯 Benefit: ${data.description}\n👤 Eligibility: ${data.eligibility || 'Check the source page'}\n⏳ Validity: ${data.date || 'Check the source page'}\n🔗 Link: ${data.sourceUrl}`;
+  if (category === 'hackathon') return `━━━━━━━━━━━━━━━━━━━━\n🔵 HACKATHON ALERT\n━━━━━━━━━━━━━━━━━━━━\n\n🏆 Event: ${data.title}\n💡 Topic: ${data.topic || data.description}\n📅 Date & Time: ${data.date || 'Check the source page'}\n🌐 Mode: ${data.mode || 'Check the source page'}\n📍 Location: ${data.location || 'Check the source page'}\n🔗 Register: ${data.register}`;
+  return `━━━━━━━━━━━━━━━━━━━━\n🟠 DEVMEET ALERT\n━━━━━━━━━━━━━━━━━━━━\n\n🎟 Event: ${data.title}\n💻 Topic: ${data.topic || data.description}\n📅 Date & Time: ${data.date || 'Check the source page'}\n🌐 Mode: ${data.mode || 'Check the source page'}\n📍 Location: ${data.location || 'Check the source page'}\n🔗 Register: ${data.register}`;
+}
+
+async function generate(body) {
+  if (!body.url || !/^https?:\/\//i.test(body.url)) throw new Error('Enter a valid http(s) URL');
+  const category = body.category || 'devmeet';
+  const attempts = [];
+  let scraped;
+  if (category === 'open-source') {
+    try { scraped = await githubExtract(body.url); if (scraped) attempts.push('github'); } catch (error) { attempts.push(`github: ${error.message}`); }
+  }
+  if (!scraped) {
+    try { scraped = await firecrawl(body.url); attempts.push('firecrawl'); } catch (error) { attempts.push(`firecrawl: ${error.message}`); }
+  }
+  if (!scraped) {
+    try { scraped = await apify(body.url); attempts.push('apify'); } catch (error) { attempts.push(`apify: ${error.message}`); }
+  }
+  if (!scraped) throw new Error(`No provider succeeded. Tried: ${attempts.join(', ') || 'none configured'}`);
+  const data = extract(scraped, body.title, body.url);
+  return { category, provider: scraped.provider, data, caption: formatPost(category, data), attempts };
+}
+
+async function serve(req, res) {
+  if (req.method === 'POST' && req.url === '/api/generate') {
+    try { return json(res, 200, await generate(await parseBody(req))); }
+    catch (error) { return json(res, 400, { error: error.message }); }
+  }
+  const requested = req.url === '/' ? '/index.html' : normalize(req.url || '/');
+  const file = join(root, 'public', requested);
+  if (!file.startsWith(join(root, 'public'))) return json(res, 404, { error: 'Not found' });
+  if (!existsSync(file)) return json(res, 404, { error: 'Not found' });
+  const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml' };
+  res.writeHead(200, { 'content-type': `${types[extname(file)] || 'application/octet-stream'}; charset=utf-8` });
+  res.end(await readFile(file));
+}
+
+http.createServer((req, res) => serve(req, res).catch(error => json(res, 500, { error: error.message }))).listen(port, () => console.log(`Community Curator running at http://localhost:${port}`));
