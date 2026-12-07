@@ -98,6 +98,19 @@ document.querySelectorAll('[data-new-category]').forEach(button => button.addEve
   $('composer').classList.remove('hidden');
   $('composer').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }));
+
+function resetComposer() {
+  $('url').value = '';
+  $('title').value = '';
+  $('image').value = '';
+  $('dropzone').textContent = 'Paste an image here or drop one into this area';
+  $('status').textContent = '';
+  imageDataUrl = '';
+  $('preview-img').removeAttribute('src');
+  $('preview-image').classList.add('hidden');
+  $('composer').classList.add('hidden');
+  $('result').classList.add('hidden');
+}
 $('close-composer').addEventListener('click', () => $('composer').classList.add('hidden'));
 
 $('generate').addEventListener('click', async () => {
@@ -108,9 +121,12 @@ $('generate').addEventListener('click', async () => {
     const body = await response.json(); if (!response.ok) throw new Error(body.error || 'Generation failed');
     renderCaption(body.caption); $('provider').textContent = body.provider; $('result-title').textContent = body.data.title; $('result').classList.remove('hidden'); $('status').textContent = body.persistence?.saved ? `Generated and saved using ${body.provider}.` : `Generated using ${body.provider}; not saved: ${body.persistence?.reason || 'Supabase unavailable'}`;
     if (!imageDataUrl && body.data.imageUrl) { $('preview-img').src = body.data.imageUrl; $('preview-image').classList.remove('hidden'); }
-    window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
-    loadPage($('category').value);
-    $('composer').classList.add('hidden');
+    const savedCategory = $('category').value;
+    loadPage(savedCategory);
+    if (body.persistence?.saved) {
+      resetComposer();
+      document.querySelector('.saved-section').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   } catch (error) { $('status').textContent = error.message; } finally { button.disabled = false; }
 });
 
