@@ -1,0 +1,3 @@
+.saved-card{min-height:0}
+.saved-card-body{flex:none}
+.saved-caption{display:block;-webkit-line-clamp:unset;max-height:220px;overflow:auto}

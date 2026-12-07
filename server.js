@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 if (existsSync(join(root, '.env'))) {
@@ -12,6 +13,97 @@ if (existsSync(join(root, '.env'))) {
   }
 }
 const port = Number(process.env.PORT || 3000);
+const supabaseUrl = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
+const supabaseKey = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+const storageBucket = process.env.SUPABASE_STORAGE_BUCKET || 'community-images';
+
+function supabaseConfigured() { return Boolean(supabaseUrl && supabaseKey); }
+
+async function supabaseFetch(path, options = {}) {
+  if (!supabaseConfigured()) throw new Error('Supabase is not configured');
+  const response = await fetch(`${supabaseUrl}/rest/v1/${path}`, {
+    ...options,
+    headers: { apikey: supabaseKey, authorization: `Bearer ${supabaseKey}`, 'content-type': 'application/json', ...(options.headers || {}) }
+  });
+  if (!response.ok) throw new Error(`Supabase returned ${response.status}: ${await response.text()}`);
+  return response.status === 204 ? null : response.json();
+}
+
+async function uploadImage(dataUrl) {
+  if (!dataUrl || !dataUrl.startsWith('data:image/')) return '';
+  if (!supabaseConfigured()) return '';
+  const match = dataUrl.match(/^data:(image\/[\w.+-]+);base64,(.+)$/);
+  if (!match) return '';
+  const mime = match[1];
+  const extension = mime.split('/')[1].replace('jpeg', 'jpg').replace(/[^a-z0-9]/gi, '');
+  const path = `posts/${randomUUID()}.${extension}`;
+  const response = await fetch(`${supabaseUrl}/storage/v1/object/${storageBucket}/${path}`, {
+    method: 'POST',
+    headers: { apikey: supabaseKey, authorization: `Bearer ${supabaseKey}`, 'content-type': mime, 'x-upsert': 'true' },
+    body: Buffer.from(match[2], 'base64')
+  });
+  if (!response.ok) throw new Error(`Supabase image upload returned ${response.status}`);
+  return `${supabaseUrl}/storage/v1/object/public/${storageBucket}/${path}`;
+}
+
+function expiryFor(category, rawDate) {
+  if (category === 'open-source') return null;
+  const value = cleanText(rawDate || '');
+  if (!value) return null;
+  const pieces = value.split(/\s+–\s+|\s+to\s+/i).filter(Boolean);
+  const chosen = pieces.at(-1) || value;
+  let parsed = new Date(chosen);
+  if (Number.isNaN(parsed.getTime())) return null;
+  if (!/[T:]\d{2}/.test(chosen) && !/\d{1,2}:\d{2}/.test(chosen)) parsed = new Date(`${chosen.replace(/\.$/, '')} 23:59:59+05:30`);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+async function savePost(category, data, caption, imageDataUrl) {
+  if (!supabaseConfigured()) return { saved: false, reason: 'Supabase is not configured' };
+  const uploadedImageUrl = await uploadImage(imageDataUrl);
+  const record = {
+    category,
+    title: data.title,
+    topic: data.topic || '',
+    description: data.description || '',
+    organizer: data.organizer || '',
+    technology: data.tech || '',
+    event_date_text: data.date || '',
+    mode: data.mode || '',
+    location: data.location || '',
+    eligibility: data.eligibility || '',
+    source_url: data.sourceUrl,
+    registration_url: data.register,
+    image_url: uploadedImageUrl || data.imageUrl || '',
+    caption,
+    provider: data.provider || '',
+    expires_at: expiryFor(category, data.rawDate || data.date),
+    updated_at: new Date().toISOString()
+  };
+  await supabaseFetch('posts?on_conflict=category,source_url', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=representation' }, body: JSON.stringify(record) });
+  return { saved: true };
+}
+
+async function listPosts(category) {
+  if (!supabaseConfigured()) return [];
+  const now = new Date().toISOString();
+  const params = new URLSearchParams({ select: '*', order: 'created_at.desc', or: `(expires_at.is.null,expires_at.gt.${now})` });
+  if (category && category !== 'all') params.set('category', `eq.${category}`);
+  return supabaseFetch(`posts?${params.toString()}`);
+}
+
+async function updatePost(id, changes) {
+  const allowed = {};
+  if (typeof changes.title === 'string') allowed.title = changes.title.trim();
+  if (typeof changes.caption === 'string') allowed.caption = changes.caption;
+  if (!Object.keys(allowed).length) throw new Error('Nothing to update');
+  allowed.updated_at = new Date().toISOString();
+  return supabaseFetch(`posts?id=eq.${encodeURIComponent(id)}`, { method: 'PATCH', headers: { Prefer: 'return=representation' }, body: JSON.stringify(allowed) });
+}
+
+async function deletePost(id) {
+  return supabaseFetch(`posts?id=eq.${encodeURIComponent(id)}`, { method: 'DELETE', headers: { Prefer: 'return=minimal' } });
+}
 
 function json(res, status, body) {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
@@ -151,6 +243,7 @@ function extract(scraped, requestedTitle, url) {
     organizer: cleanText(ld.organizer?.name || ld.organizer || meta.author || ''),
     tech: usable(structured.technology || meta.programmingLanguage || meta.language || ''),
     date,
+    rawDate: dateValue,
     mode,
     location: usable(structured.location || location),
     eligibility: usable(structured.eligibility || ld.audience || ld.eligibility || ''),
@@ -162,10 +255,10 @@ function extract(scraped, requestedTitle, url) {
 }
 
 function formatPost(category, data) {
-  if (category === 'open-source') return `━━━━━━━━━━━━━━━━━━━━\n🟣 OPEN SOURCE PICK\n━━━━━━━━━━━━━━━━━━━━\n\n📦 Project: ${data.title}\nWhat it does: ${data.description}\n💡 Why it's useful: Explore the project and its documentation.\n🛠 Tech: ${data.tech || 'See the repository'}\n🔗 GitHub: ${data.sourceUrl}\n🚀 Try it: ${data.sourceUrl}`;
-  if (category === 'resource') return `━━━━━━━━━━━━━━━━━━━━\n🟢 RESOURCE DROP\n━━━━━━━━━━━━━━━━━━━━\n\n🧰 Resource: ${data.title}\n🎯 Benefit: ${data.description}\n👤 Eligibility: ${data.eligibility || 'Check the source page'}\n⏳ Validity: ${data.date || 'Check the source page'}\n🔗 Link: ${data.sourceUrl}`;
-  if (category === 'hackathon') return `━━━━━━━━━━━━━━━━━━━━\n🔵 HACKATHON ALERT\n━━━━━━━━━━━━━━━━━━━━\n\n🏆 Event: ${data.title}\n💡 Topic: ${data.topic || data.description}\n📅 Date & Time: ${data.date || 'Check the source page'}\n🌐 Mode: ${data.mode || 'Check the source page'}\n📍 Location: ${data.location || 'Check the source page'}\n🔗 Register: ${data.register}`;
-  return `━━━━━━━━━━━━━━━━━━━━\n🟠 DEVMEET ALERT\n━━━━━━━━━━━━━━━━━━━━\n\n🎟 Event: ${data.title}\n💻 Topic: ${data.topic || data.description}\n📅 Date & Time: ${data.date || 'Check the source page'}\n🌐 Mode: ${data.mode || 'Check the source page'}\n📍 Location: ${data.location || 'Check the source page'}\n🔗 Register: ${data.register}`;
+  if (category === 'open-source') return `📦 Project: ${data.title}\nWhat it does: ${data.description}\n💡 Why it's useful: Explore the project and its documentation.\n🛠 Tech: ${data.tech || 'See the repository'}\n🔗 GitHub: ${data.sourceUrl}\n🚀 Try it: ${data.sourceUrl}`;
+  if (category === 'resource') return `🧰 Resource: ${data.title}\n🎯 Benefit: ${data.description}\n👤 Eligibility: ${data.eligibility || 'Check the source page'}\n⏳ Validity: ${data.date || 'Check the source page'}\n🔗 Link: ${data.sourceUrl}`;
+  if (category === 'hackathon') return `🏆 Event: ${data.title}\n💡 Topic: ${data.topic || data.description}\n📅 Date & Time: ${data.date || 'Check the source page'}\n🌐 Mode: ${data.mode || 'Check the source page'}\n📍 Location: ${data.location || 'Check the source page'}\n🔗 Register: ${data.register}`;
+  return `🎟 Event: ${data.title}\n💻 Topic: ${data.topic || data.description}\n📅 Date & Time: ${data.date || 'Check the source page'}\n🌐 Mode: ${data.mode || 'Check the source page'}\n📍 Location: ${data.location || 'Check the source page'}\n🔗 Register: ${data.register}`;
 }
 
 async function generate(body) {
@@ -184,10 +277,31 @@ async function generate(body) {
   }
   if (!scraped) throw new Error(`No provider succeeded. Tried: ${attempts.join(', ') || 'none configured'}`);
   const data = extract(scraped, body.title, body.url);
-  return { category, provider: scraped.provider, data, caption: formatPost(category, data), attempts };
+  data.provider = scraped.provider;
+  const caption = formatPost(category, data);
+  let persistence = { saved: false, reason: 'Supabase is not configured' };
+  try { persistence = await savePost(category, data, caption, body.imageDataUrl); }
+  catch (error) { persistence = { saved: false, reason: error.message }; }
+  return { category, provider: scraped.provider, data, caption, attempts, persistence };
 }
 
 async function serve(req, res) {
+  const requestUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const postMatch = requestUrl.pathname.match(/^\/api\/posts\/([^/]+)$/);
+  if (postMatch && req.method === 'PATCH') {
+    try { return json(res, 200, { post: (await updatePost(decodeURIComponent(postMatch[1]), await parseBody(req)))[0] }); }
+    catch (error) { return json(res, 400, { error: error.message }); }
+  }
+  if (postMatch && req.method === 'DELETE') {
+    try { await deletePost(decodeURIComponent(postMatch[1])); return json(res, 200, { deleted: true }); }
+    catch (error) { return json(res, 400, { error: error.message }); }
+  }
+  if (req.method === 'GET' && req.url.startsWith('/api/posts')) {
+    try {
+      const query = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+      return json(res, 200, { posts: await listPosts(query.searchParams.get('category') || 'all'), configured: supabaseConfigured() });
+    } catch (error) { return json(res, 500, { error: error.message }); }
+  }
   if (req.method === 'POST' && req.url === '/api/generate') {
     try { return json(res, 200, await generate(await parseBody(req))); }
     catch (error) { return json(res, 400, { error: error.message }); }
